@@ -146,8 +146,8 @@ class TestModelCache:
         asyncio.run(requests())
         assert render_count(renderer) == 1
 
-    def test_separate_workers_share_one_render(self, renderer):
-        """Test that separate worker processes share one render."""
+    def test_separate_workers_share_completed_results(self, renderer):
+        """Cold workers can render independently; a later worker must hit."""
         (renderer / "delay").write_text("0.3")
 
         async def requests():
@@ -155,8 +155,12 @@ class TestModelCache:
                 asyncio.to_thread(render_in_process, renderer, width=4) for _ in range(3)
             ))
 
-        assert len(set(asyncio.run(requests()))) == 1
-        assert render_count(renderer) == 1
+        results = asyncio.run(requests())
+        assert len(set(results)) == 1
+        cold_renders = render_count(renderer)
+        assert 1 <= cold_renders <= len(results)
+        assert render_in_process(renderer, width=4) == results[0]
+        assert render_count(renderer) == cold_renders
 
     def test_failed_render_is_not_cached(self, renderer):
         """Test that a failed render is retried rather than cached."""
@@ -182,7 +186,7 @@ class TestModelCache:
         render_in_process(renderer, width=4)
         render_in_process(renderer, width=4)
         assert render_count(renderer) == 2
-        assert not list((renderer / "cache").rglob("*.stl"))
+        assert not (renderer / "cache").exists()
 
     def test_oversized_result_is_returned_but_not_stored(self, renderer, monkeypatch):
         """Test that models exceeding the budget are returned without being stored."""
@@ -191,12 +195,14 @@ class TestModelCache:
         assert len(first) > 1
         assert render_in_process(renderer, width=4) == first
         assert render_count(renderer) == 2
-        assert not list((renderer / "cache").rglob("*.stl"))
+        assert not list((renderer / "cache").rglob("output.pkl"))
 
     def test_budget_evicts_least_recently_used_artifact(self, renderer, monkeypatch):
         """Test that eviction preserves the most recently used artifacts."""
-        first = render_in_process(renderer, width=1)
-        monkeypatch.setenv("GOEWS_CACHE_MAX_BYTES", str(2 * len(first)))
+        # Large equal-sized payloads make joblib metadata negligible.
+        (renderer / "models" / "model.scad").write_text("//" + "x" * 65536)
+        monkeypatch.setenv("GOEWS_CACHE_MAX_BYTES", str(150 * 1024))
+        render_in_process(renderer, width=1)
         render_in_process(renderer, width=2)
         render_in_process(renderer, width=1)  # Touch the first entry.
         render_in_process(renderer, width=3)  # Evict width=2, not width=1.
@@ -204,7 +210,7 @@ class TestModelCache:
         assert render_count(renderer) == 3
         render_in_process(renderer, width=2)
         assert render_count(renderer) == 4
-        assert sum(p.stat().st_size for p in (renderer / "cache").rglob("*.stl")) <= 2 * len(first)
+        assert len(list((renderer / "cache").rglob("output.pkl"))) == 2
 
     def test_cancelled_waiter_does_not_cancel_shared_render(self, renderer):
         """Test that cancelling one caller does not cancel another caller's render."""
@@ -235,7 +241,7 @@ class TestModelCache:
                     await asyncio.sleep(0.01)
             (renderer / "models" / "model.scad").write_text("cube(2);\n")
             await task
-            assert not list((renderer / "cache").rglob("*.stl"))
+            assert not list((renderer / "cache").rglob("output.pkl"))
             await openscad.build("model.scad", width=4)
 
         asyncio.run(requests())
@@ -259,11 +265,15 @@ class TestModelCache:
         def disk_full(*args):
             raise OSError("disk full")
 
-        monkeypatch.setattr(os, "replace", disk_full)
-        result = asyncio.run(openscad.build("model.scad", width=4))
+        from joblib import numpy_pickle
+        from joblib._store_backends import CacheWarning
+
+        monkeypatch.setattr(numpy_pickle, "dump", disk_full)
+        with pytest.warns(CacheWarning):
+            result = asyncio.run(openscad.build("model.scad", width=4))
         assert result.startswith(b"solid test")
-        assert not list((renderer / "cache").rglob("*.stl"))
-        assert not list((renderer / "cache").rglob(".write-*"))
+        assert not list((renderer / "cache").rglob("output.pkl"))
+        assert render_count(renderer) == 1
 
     def test_unavailable_fingerprint_bypasses_cache(self, renderer):
         """Test that unknown generation inputs bypass disk caching."""
@@ -272,28 +282,23 @@ class TestModelCache:
         render_in_process(renderer, width=4)
         render_in_process(renderer, width=4)
         assert render_count(renderer) == 2
-        assert not list((renderer / "cache").rglob("*.stl"))
+        assert not list((renderer / "cache").rglob("output.pkl"))
 
     def test_lowered_budget_prunes_existing_entries_on_read(self, renderer, monkeypatch):
         """Test that reading the cache enforces a reduced storage budget."""
         render_in_process(renderer, width=4)
         monkeypatch.setenv("GOEWS_CACHE_MAX_BYTES", "1")
         render_in_process(renderer, width=4)
-        assert not list((renderer / "cache").rglob("*.stl"))
+        assert not list((renderer / "cache").rglob("output.pkl"))
         assert render_count(renderer) == 2
 
-    def test_symlinked_artifact_is_not_read_or_deleted(self, renderer):
-        """Test that an artifact symlink is neither followed nor deleted."""
-        render_in_process(renderer, width=4)
-        artifact, = (renderer / "cache").rglob("*.stl")
-        outside = renderer / "unrelated.stl"
-        outside.write_bytes(b"not a cached model")
-        artifact.unlink()
-        artifact.symlink_to(outside)
-        assert render_in_process(renderer, width=4) != outside.read_bytes()
-        assert outside.read_bytes() == b"not a cached model"
-        assert artifact.is_symlink()
-        assert render_count(renderer) == 2
+    def test_shared_cache_parent_is_not_used(self, renderer):
+        """Never load pickles below a parent writable by other users."""
+        cache = renderer / "cache"
+        cache.mkdir()
+        cache.chmod(0o777)
+        assert render_in_process(renderer, width=4).startswith(b"solid test")
+        assert list(cache.iterdir()) == []
 
     def test_symlinked_namespace_is_not_used(self, renderer):
         """Test that a symlink cannot replace the private cache directory."""
@@ -301,21 +306,19 @@ class TestModelCache:
         cache.mkdir()
         outside = renderer / "unrelated"
         outside.mkdir(mode=0o700)
-        (cache / "artifacts-v1").symlink_to(outside, target_is_directory=True)
+        (cache / "joblib-v1").symlink_to(outside, target_is_directory=True)
         assert render_in_process(renderer, width=4).startswith(b"solid test")
         assert list(outside.iterdir()) == []
 
     def test_cleanup_preserves_unrelated_files(self, renderer):
-        """Test that cleanup removes interrupted writes but preserves unrelated files."""
+        """Joblib must not alter files from the old artifact store."""
         render_in_process(renderer, width=4)
-        artifact, = (renderer / "cache").rglob("*.stl")
-        unrelated = artifact.parent / "user-model.stl"
+        legacy = renderer / "cache" / "artifacts-v1"
+        legacy.mkdir()
+        unrelated = legacy / "user-model.stl"
         unrelated.write_bytes(b"keep me")
-        orphan = artifact.parent / ".write-orphan"
-        orphan.write_bytes(b"partial output")
         render_in_process(renderer, width=4)
         assert unrelated.read_bytes() == b"keep me"
-        assert not orphan.exists()
 
     def test_observability_reports_hit_miss_render_and_storage(self, renderer, caplog):
         """Test that logs report cache usage and retained bytes."""
@@ -331,7 +334,7 @@ class TestModelCache:
         assert "model_cache miss" in caplog.text
         assert "model_cache hit" in caplog.text
         assert "model_cache render" in caplog.text
-        assert "storage_bytes=" in caplog.text
+        assert "bytes=" in caplog.text
 
     def test_tile_stack_preview_and_bundle_reuse_artifacts(self, renderer):
         """Test that tile-stack previews and bundle downloads share cached models."""

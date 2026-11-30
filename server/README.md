@@ -1,7 +1,7 @@
 # Model generation cache
 
 The STL cache sits behind `server.openscad.build()`.
-`generation.py` fingerprints generation inputs, `model_cache.py` manages disk storage,
+`generation.py` fingerprints generation inputs, `model_cache.py` configures joblib,
 and `openscad.py` coordinates cache access and rendering.
 The Makefile's prebuilt `build/` catalog is separate and is not consulted.
 PNG screenshots use a separate in-memory cache.
@@ -48,28 +48,28 @@ rather than risking an incorrectly identified artifact.
 ## Storage and concurrency
 
 Cache hits return the stored STL bytes unchanged.
-Concurrent identical requests share an in-flight task in each worker,
-and bounded POSIX lock files coordinate renders between workers.
+Concurrent identical requests share an in-flight task in each worker.
+Workers reuse completed results via the same local directory.
+Two workers that miss at the same time may each render the model.
 Completed STL results are not retained in a separate in-memory LRU.
 A disconnected client does not cancel a render shared by other callers.
-Writes use temporary files and atomic replacement;
-failed renders are not stored, and cache I/O failures fall back to generation.
+Joblib manages entry writes. Failed renders are not cached.
+Cache I/O and STL generation run outside the server event loop.
 
-Least-recently-used artifacts are evicted on reads and writes to respect the budget,
-including artifacts from previous generation fingerprints.
+The server calls [`Memory.reduce_size(bytes_limit=...)`](https://github.com/joblib/joblib/blob/1.6.0/joblib/memory.py)
+when opening the cache and after a miss.
+Joblib uses filesystem access times to prefer recently accessed entries,
+including across generation fingerprints.
 Oversized results are returned but not stored.
-The budget counts retained STL content, not filesystem overhead or in-flight
-response buffers; writes can temporarily require additional disk space.
-Interrupted-write temporary files are cleaned on the next cache operation.
+The budget includes serialized results and per-entry metadata.
+Concurrent writes can temporarily require additional disk space.
 The zero-budget setting bypasses the cache without deleting old files.
-To clear it manually, stop all workers before removing its private namespace;
-never remove live lock files while workers are using them.
+To clear it manually, stop all workers before removing its private namespace.
 
 ## Diagnostics
 
-The `openscad` and `openscad.cache` loggers report hits, misses, render duration,
-stored bytes, evictions, and cache failures at INFO/WARNING level.
-Enable INFO logging for these loggers when inspecting cache effectiveness.
+The `openscad` logger reports cache lookups, result sizes, and render duration.
+Enable INFO logging when inspecting cache effectiveness.
 A cache hit guarantees byte identity;
 a fresh render after eviction or invalidation is not a promise of identical
 STL serialization across renderer or library versions.

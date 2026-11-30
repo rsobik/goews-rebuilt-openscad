@@ -146,13 +146,13 @@ actually writable by the `goews` user.
 The part generator caches STL files on disk so previews and downloads can reuse
 models across server restarts.
 Tile-stack previews and ZIP downloads share the same cached models.
-The default cache holds up to 512 MiB and removes the least recently used files
-when space is needed.
+The default cache budget is 512 MiB.
+Joblib removes older entries when their combined size exceeds the budget.
 
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
-| `GOEWS_CACHE_DIR` | `$XDG_CACHE_HOME/goews`, or `~/.cache/goews` | Parent of the private `artifacts-v1` cache directory. |
-| `GOEWS_CACHE_MAX_BYTES` | `536870912` (512 MiB) | Maximum retained STL bytes; `0` disables disk caching. |
+| `GOEWS_CACHE_DIR` | `$XDG_CACHE_HOME/goews`, or `~/.cache/goews` | Parent of the private `joblib-v1` cache directory. |
+| `GOEWS_CACHE_MAX_BYTES` | `536870912` (512 MiB) | Joblib entry budget, including metadata; `0` disables disk caching. |
 | `GOEWS_GENERATOR_REVISION` | Empty | Extra revision for generation inputs not detected automatically. |
 
 For production, use a local filesystem on Linux or macOS and provision a directory
@@ -160,15 +160,17 @@ such as `/var/cache/goews`, owned by the service user.
 Set `GOEWS_CACHE_DIR` in the service environment and use the same directory and budget
 for all workers.
 Keep the cache outside the checkout and OpenSCAD library directories.
-The cache creates its private `artifacts-v1` directory with mode `0700`;
-it must not be a symbolic link or accessible by other users.
-Do not use a network filesystem or share the cache with untrusted writers.
+The cache creates its private `joblib-v1` directory with mode `0700`.
+Joblib loads pickled results: the cache content and its parent path must be trusted.
+Do not restore untrusted backups, share this directory with other users,
+or put it on a network filesystem.
 
 Changes to model sources, libraries, or the renderer invalidate cached models.
 Set `GOEWS_GENERATOR_REVISION` when changing other inputs, such as system fonts.
 Cache I/O failures fall back to rendering without caching.
 
-To clear the cache, stop all workers before removing the `artifacts-v1` directory.
+To clear the cache, stop all workers before removing the `joblib-v1` directory.
+Files in an older `artifacts-v1` directory are not loaded or removed.
 Setting the budget to zero disables caching without deleting existing files.
 See [cache implementation and diagnostics](server/README.md) for invalidation details,
 logging, and reproducibility limits.

@@ -1,13 +1,13 @@
 import asyncio
 from async_lru import alru_cache
-from contextlib import AsyncExitStack
+from functools import lru_cache
 import logging
 from pathlib import Path
 import subprocess
 import time
 
 from server.generation import generation_fingerprint
-from server.model_cache import ArtifactCache, artifact_key, cache_budget, cache_directory
+from server.model_cache import cache_budget, cache_directory, open_memory
 
 
 logger = logging.getLogger("openscad")
@@ -32,6 +32,7 @@ def openscad_failure(stderr: bytes, action: str) -> OpenSCADError:
 
 # Allow up to 32 processes at once
 process_semaphore = asyncio.Semaphore(32)
+
 
 def parameter_definitions(params: dict) -> tuple:
     """Canonicalize the effective -D arguments, not the raw request JSON."""
@@ -75,75 +76,95 @@ async def _cached_build(
     project: Path, model_file: str, definitions: tuple,
     generation: str | None, directory: Path, budget: int,
 ) -> bytes:
-    if generation is None:
-        return await _build(project, model_file, definitions)
-    key = artifact_key(model_file, definitions, generation, RENDER_BACKEND, EXPORT_FORMAT)
-    async with AsyncExitStack() as stack:
-        try:
-            cache = await asyncio.to_thread(ArtifactCache, directory, budget)
-            await stack.enter_async_context(cache.generation_lock(key))
-            cached = await asyncio.to_thread(cache.read, key)
-        except OSError as exc:
-            logger.warning("model_cache read unavailable; bypassing cache: %s", exc)
-            return await _build(project, model_file, definitions)
-        if cached is not None:
-            logger.info("model_cache hit key=%s bytes=%d", key, len(cached))
-            return cached
-        logger.info("model_cache miss key=%s", key)
-        started = time.monotonic()
-        result = await _build(project, model_file, definitions)
-        logger.info(
-            "model_cache render key=%s seconds=%.3f bytes=%d",
-            key, time.monotonic() - started, len(result),
+    async with process_semaphore:
+        if generation is None:
+            return await asyncio.to_thread(
+                _render, project, model_file, definitions, RENDER_BACKEND, EXPORT_FORMAT,
+            )
+        return await asyncio.to_thread(
+            _load_or_render, project, model_file, definitions, generation, directory, budget,
         )
+
+
+class _UncachedResult(Exception):
+    """Return the render to the caller without letting Memory persist it."""
+
+    def __init__(self, stl: bytes):
+        self.stl = stl
+
+
+@lru_cache(maxsize=4)
+def _model_cache(directory: Path, budget: int):
+    memory = open_memory(directory)
+    memory.reduce_size(bytes_limit=budget)
+    return memory, memory.cache(_render_version, ignore=["budget"])
+
+
+def _load_or_render(
+    project: Path, model_file: str, definitions: tuple, generation: str, directory: Path, budget: int,
+) -> bytes:
+    args = (project, model_file, definitions, RENDER_BACKEND, EXPORT_FORMAT)
+    try:
+        memory, cached = _model_cache(directory, budget)
+        hit = cached.check_call_in_cache(*args, generation, budget)
+        result = cached(*args, generation, budget)
+    except _UncachedResult as exc:
+        return exc.stl
+    except OSError as exc:
+        logger.warning("model_cache unavailable; bypassing cache: %s", exc)
+        return _render(*args)
+
+    logger.info("model_cache %s model=%s bytes=%d", "hit" if hit else "miss", model_file, len(result))
+    if not hit:
         try:
-            # Do not publish under an obsolete key if sources changed mid-render.
-            if await asyncio.to_thread(generation_fingerprint, project) == generation:
-                await asyncio.to_thread(cache.write, key, result)
-            else:
-                logger.warning("model_cache inputs changed during render; not storing key=%s", key)
-        except (OSError, subprocess.SubprocessError) as exc:
-            logger.warning("model_cache write unavailable; returning uncached result: %s", exc)
-        return result
+            memory.reduce_size(bytes_limit=budget)
+        except OSError as exc:
+            logger.warning("model_cache cleanup failed: %s", exc)
+    return result
 
 
-async def _build(project: Path, model_file: str, definitions: tuple) -> bytes:
+def _render_version(
+    project: Path, model_file: str, definitions: tuple, backend: str, output_format: str,
+    generation: str, budget: int,
+) -> bytes:
+    result = _render(project, model_file, definitions, backend, output_format)
+    if not result or len(result) > budget:
+        raise _UncachedResult(result)
+    try:
+        unchanged = generation_fingerprint(project) == generation
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("model_cache cannot verify inputs: %s", exc)
+        unchanged = False
+    if not unchanged:
+        raise _UncachedResult(result)
+    return result
+
+
+def _render(
+    project: Path, model_file: str, definitions: tuple, backend: str, output_format: str,
+) -> bytes:
     cmd = [
         "openscad",
         "--backend",
-        RENDER_BACKEND,
+        backend,
         str(project / model_file),
         "-o",
         "-",
         "--export-format",
-        EXPORT_FORMAT,
+        output_format,
     ]
     for name, value in definitions:
         cmd += ["-D", f"{name}={value}"]
 
-    async with process_semaphore:
-        proc = None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await proc.communicate()
-        except asyncio.CancelledError:
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            raise
-        except Exception as exc:
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            logger.exception("Got exception running openscad")
-            raise OpenSCADError("Model generation failed") from exc
-
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, capture_output=True)
+    except OSError as exc:
+        raise OpenSCADError("Model generation failed") from exc
     if proc.returncode != 0:
-        raise openscad_failure(stderr, "Model generation")
-
-    return stdout
+        raise openscad_failure(proc.stderr, "Model generation")
+    logger.info("model_cache render model=%s seconds=%.3f", model_file, time.monotonic() - started)
+    return proc.stdout
 
 
 @alru_cache(maxsize=256)
